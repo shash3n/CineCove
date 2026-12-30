@@ -46,10 +46,36 @@ import {
 } from "../lib/media";
 import { parseSubtitles } from "../lib/subtitles";
 import { SubtitleAppearance, subtitleStyle } from "./SubtitleAppearance";
-import { EmbeddedMediaService, trackLabel } from "../lib/embedded";
-import type { EmbeddedTrack, MediaProbe } from "../lib/embedded";
+import {
+  EmbeddedMediaService,
+  trackLabel,
+  audioTrackToExtract,
+  isTrackCancelled,
+} from "../lib/embedded";
+import type {
+  EmbeddedTrack,
+  MediaProbe,
+  TrackTaskPriority,
+} from "../lib/embedded";
 import { useSegmentAudio } from "../lib/useSegmentAudio";
 const speeds = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const cueKey = (cue: Cue) => `${cue.start}|${cue.end}|${cue.text}`;
+function mergeCues(current: Cue[], incoming: Cue[]) {
+  const merged = new Map<string, Cue>();
+  for (const cue of current) merged.set(cueKey(cue), cue);
+  for (const cue of incoming) merged.set(cueKey(cue), cue);
+  return Array.from(merged.values()).sort(
+    (a, b) => a.start - b.start || a.end - b.end,
+  );
+}
+interface SubtitleWindowState {
+  request: number;
+  track: EmbeddedTrack;
+  windowSeconds: number;
+  loaded: Set<number>;
+  loading: Map<number, Promise<void>>;
+  retryAfter: Map<number, number>;
+}
 import { TimelinePreview } from "../lib/timelinePreview";
 export function Timeline({
   position,
@@ -448,9 +474,9 @@ export function AudioTrackMenu({
             </button>
           ))}
           <p className="fine-print">
-            Alternate audio is decoded locally in 2-minute windows. Seeking may
-            briefly buffer. Output is stereo AAC; the original track is
-            untouched.
+            Alternate audio is decoded locally in 30-second windows, with the
+            next window prepared ahead. Seeking may briefly buffer. Output is
+            stereo PCM; the original track is untouched.
           </p>
         </>
       )}
@@ -801,6 +827,7 @@ export default function VideoPlayer({
     [embeddedSubtitle, setEmbeddedSubtitle] = useState<number | null>(null);
   const shortcutActions = useRef({ captions: () => {} });
   const subtitleRequest = useRef(0);
+  const subtitleWindows = useRef<SubtitleWindowState | null>(null);
   const subtitleChosen = useRef(false),
     audioChosen = useRef(false);
   const autoSubtitle = useRef(false),
@@ -845,26 +872,163 @@ export default function VideoPlayer({
     return () => {
       cancelled = true;
       subtitleRequest.current++;
+      subtitleWindows.current = null;
       engine.dispose();
     };
   }, [file]);
+  const ensureSubtitleWindow = (
+    request: number,
+    track: EmbeddedTrack,
+    index: number,
+    priority: TrackTaskPriority = "playback",
+  ): Promise<void> => {
+    const state = subtitleWindows.current;
+    const service = embeddedService.current;
+    if (
+      !alive.current ||
+      !state ||
+      state.request !== request ||
+      subtitleRequest.current !== request ||
+      !service?.subtitlesWindow
+    )
+      return Promise.resolve();
+    if (state.loaded.has(index)) return Promise.resolve();
+    const existing = state.loading.get(index);
+    if (existing) return existing;
+    if (
+      priority === "background" &&
+      (state.retryAfter.get(index) ?? 0) > performance.now()
+    )
+      return Promise.resolve();
+    const start = index * state.windowSeconds;
+    let promise: Promise<void>;
+    promise = service
+      .subtitlesWindow(track, start, state.windowSeconds, priority)
+      .then((windowCues) => {
+        if (
+          !alive.current ||
+          subtitleWindows.current !== state ||
+          state.request !== request ||
+          subtitleRequest.current !== request
+        )
+          return;
+        state.loaded.add(index);
+        state.retryAfter.delete(index);
+        setCues((previous) => mergeCues(previous, windowCues));
+      })
+      .catch((error) => {
+        if (
+          isTrackCancelled(error) &&
+          subtitleWindows.current === state &&
+          state.request === request &&
+          subtitleRequest.current === request
+        )
+          state.retryAfter.set(index, performance.now() + 1500);
+        throw error;
+      })
+      .finally(() => {
+        if (state.loading.get(index) === promise)
+          state.loading.delete(index);
+      });
+    state.loading.set(index, promise);
+    return promise;
+  };
+  const ensureSubtitleAt = (time: number) => {
+    const state = subtitleWindows.current;
+    if (!state) return;
+    const request = subtitleRequest.current;
+    if (state.request !== request) return;
+    const current = Math.max(0, Math.floor(time / state.windowSeconds));
+    if (!state.loaded.has(current) && !state.loading.has(current))
+      void ensureSubtitleWindow(
+        request,
+        state.track,
+        current,
+        "playback",
+      ).catch(() => {});
+    const duration = video.current?.duration;
+    const last =
+      duration && Number.isFinite(duration)
+        ? Math.ceil(duration / state.windowSeconds)
+        : Infinity;
+    const remaining = (current + 1) * state.windowSeconds - time;
+    const next = current + 1;
+    if (
+      remaining <= 120 &&
+      next < last &&
+      !state.loaded.has(next) &&
+      !state.loading.has(next) &&
+      (state.retryAfter.get(next) ?? 0) <= performance.now()
+    )
+      void ensureSubtitleWindow(
+        request,
+        state.track,
+        next,
+        "background",
+      ).catch(() => {});
+  };
+  const suspendSubtitleWindows = () => {
+    const state = subtitleWindows.current;
+    if (!state) return;
+    state.request = subtitleRequest.current;
+    state.loading.clear();
+    state.retryAfter.clear();
+  };
   const loadEmbeddedSubtitle = async (
     track: EmbeddedTrack,
     automatic = false,
   ) => {
-    if (!automatic) rememberCaptions(true);
+    const engine = embeddedService.current;
+    if (!automatic) {
+      rememberCaptions(true);
+      engine?.interrupt?.();
+    }
     const request = ++subtitleRequest.current;
     setSubtitleBusy(true);
     try {
-      const parsed = await embeddedService.current!.subtitles(track);
+      if (!engine) throw new Error("Embedded track service is unavailable.");
+      const windowSeconds = engine.subtitleWindowSeconds ?? 300;
+      const state: SubtitleWindowState = {
+        request,
+        track,
+        windowSeconds,
+        loaded: new Set(),
+        loading: new Map(),
+        retryAfter: new Map(),
+      };
+      subtitleWindows.current = state;
+      setCues([]);
+      const v = video.current;
+      const index = Math.max(
+        0,
+        Math.floor((v?.currentTime ?? 0) / windowSeconds),
+      );
+      const priority = automatic ? "playback" : "interactive";
+      while (
+        alive.current &&
+        request === subtitleRequest.current &&
+        embeddedService.current === engine &&
+        !state.loaded.has(index)
+      ) {
+        try {
+          await ensureSubtitleWindow(request, track, index, priority);
+        } catch (e) {
+          if (!isTrackCancelled(e) || request !== subtitleRequest.current)
+            throw e;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
       if (!alive.current || request !== subtitleRequest.current) return;
-      setCues(parsed);
       setSubtitleName(trackLabel(track));
       setEmbeddedSubtitle(track.index);
       setSubEnabled(true);
       selectTrack(-1);
     } catch (e) {
-      if (alive.current && request === subtitleRequest.current)
+      if (
+        alive.current &&
+        request === subtitleRequest.current &&
+        !isTrackCancelled(e)
+      )
         notify(
           (e as Error).message || "Embedded subtitle extraction failed.",
           true,
@@ -876,6 +1040,7 @@ export default function VideoPlayer({
   };
   const cancelTracks = () => {
     subtitleRequest.current++;
+    subtitleWindows.current = null;
     setSubtitleBusy(false);
     segmentAudio.restore();
     embeddedService.current?.dispose();
@@ -1154,7 +1319,10 @@ export default function VideoPlayer({
               enabled: i === index,
             })),
           );
-        } else segmentAudio.select(preferred, !showResume);
+        } else {
+          const extracted = audioTrackToExtract(audioTracks);
+          if (extracted) segmentAudio.select(extracted, !showResume);
+        }
       }
     }
     if (!autoSubtitle.current && !subtitleChosen.current) {
@@ -1212,11 +1380,14 @@ export default function VideoPlayer({
   shortcutActions.current.captions = () => {
     const enabled = subEnabled || trackIndex >= 0;
     rememberCaptions(!enabled);
-    subtitleRequest.current++;
-    setSubtitleBusy(false);
     selectTrack(-1);
     setSubEnabled(false);
-    if (enabled) return;
+    if (enabled) {
+      subtitleRequest.current++;
+      suspendSubtitleWindows();
+      setSubtitleBusy(false);
+      return;
+    }
     if (cues.length) {
       setSubEnabled(true);
       return;
@@ -1245,6 +1416,9 @@ export default function VideoPlayer({
       if (f.size > 5 * 1024 * 1024)
         throw new Error("Subtitle files must be under 5 MB.");
       const parsed = parseSubtitles(await f.text(), extension(f.name));
+      subtitleRequest.current++;
+      subtitleWindows.current = null;
+      setSubtitleBusy(false);
       setCues(parsed);
       setSubtitleName(f.name);
       setEmbeddedSubtitle(null);
@@ -1412,6 +1586,7 @@ export default function VideoPlayer({
           onTimeUpdate={() => {
             const v = video.current!;
             setPosition(v.currentTime);
+            ensureSubtitleAt(v.currentTime);
             const watched =
               v.duration > 0 && v.currentTime / v.duration >= WATCHED_THRESHOLD;
             if (
@@ -1422,6 +1597,10 @@ export default function VideoPlayer({
               lastSave.current = Date.now();
               save();
             }
+          }}
+          onSeeked={() => {
+            const v = video.current;
+            if (v) ensureSubtitleAt(v.currentTime);
           }}
           onPlay={() => setPlaying(true)}
           onPause={() => {
@@ -1648,6 +1827,7 @@ export default function VideoPlayer({
                   rememberCaptions(enabled);
                   if (!enabled) {
                     subtitleRequest.current++;
+                    suspendSubtitleWindows();
                     setSubtitleBusy(false);
                   }
                   setSubEnabled(enabled);
@@ -1661,6 +1841,7 @@ export default function VideoPlayer({
                   if (index >= 0) {
                     rememberCaptions(true);
                     subtitleRequest.current++;
+                    suspendSubtitleWindows();
                     setSubtitleBusy(false);
                   }
                   selectTrack(index);

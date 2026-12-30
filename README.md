@@ -114,11 +114,11 @@ To reproduce these captures, start `npm run dev`, then run `node scripts/capture
 ### Subtitles and audio
 
 - Load external **SRT, WebVTT, ASS, or SSA** subtitles.
-- Inspect embedded tracks locally and extract supported text subtitles as WebVTT. Prefer default audio and subtitle tracks and remember whether captions are enabled.
+- Inspect embedded tracks locally and extract supported text subtitles as WebVTT in short time windows so subtitles appear without scanning the whole file first. Prefer default audio and subtitle tracks and remember whether captions are enabled.
 - Adjust subtitle font, size, text color and opacity, edges, background, top/bottom placement, distance from the chosen edge (0–40%), and timing offset (±120 seconds). The default edge distance is 4%; height is controlled by a precise slider in Settings and the player subtitle menu.
 - Save subtitle appearance and language preferences locally; restore defaults from Settings or the player.
 - Switch native audio tracks where the browser supports them. Browser audio continues while a default embedded audio track prepares, then switches to the ready track.
-- For supported streams, decode an alternate stereo AAC track in synchronized 120-second windows, with limited caching and prefetching.
+- For supported streams, decode an alternate stereo track in synchronized 30-second windows locally (120-second AAC windows when shared), with limited caching and prefetching.
 
 **Subtitle limitations:** Advanced ASS/SSA styling and image-based subtitle formats such as PGS, VobSub, and DVB are not rendered. Embedded extraction may take time and is limited to 10 MB of subtitle output and three cached extracted tracks per open video.
 

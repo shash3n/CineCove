@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import type { EmbeddedMediaService, EmbeddedTrack } from "./embedded";
-const WINDOW = 120;
+import {
+  isTrackCancelled,
+  type TrackMediaService,
+  type TrackTaskPriority,
+  type EmbeddedTrack,
+} from "./embedded";
 export function useSegmentAudio(
   video: RefObject<HTMLVideoElement | null>,
-  service: RefObject<EmbeddedMediaService | null>,
+  service: RefObject<TrackMediaService | null>,
   volume: number,
   muted: boolean,
   speed: number,
@@ -39,11 +43,20 @@ export function useSegmentAudio(
     if (video.current) video.current.muted = current.current.muted;
   }, [video]);
   const chunk = useCallback(
-    (track: EmbeddedTrack, start: number) => {
+    (
+      track: EmbeddedTrack,
+      start: number,
+      priority: TrackTaskPriority = "playback",
+    ) => {
       const key = track.index + ":" + start;
       let promise = cache.current.get(key);
       if (!promise) {
-        promise = service.current!.audioSegment(track, start);
+        promise = service.current!.audioSegment(
+          track,
+          start,
+          service.current!.audioWindowSeconds ?? 120,
+          priority,
+        );
         cache.current.set(key, promise);
         while (cache.current.size > 3)
           cache.current.delete(cache.current.keys().next().value!);
@@ -56,10 +69,17 @@ export function useSegmentAudio(
     [service],
   );
   const prepare = useCallback(
-    async (time: number, resume: boolean, keepOriginal = false) => {
+    async (
+      time: number,
+      resume: boolean,
+      keepOriginal = false,
+      seamless = false,
+      priority: TrackTaskPriority = "playback",
+    ) => {
       const v = video.current,
         t = selected.current;
       if (!v || !t || !service.current) return;
+      const WINDOW = service.current.audioWindowSeconds ?? 120;
       const start = Math.floor(time / WINDOW) * WINDOW;
       if (windowStart.current === start && audio.current?.src) {
         const a = audio.current;
@@ -68,15 +88,24 @@ export function useSegmentAudio(
         if (resume) a.play().catch(() => {});
         return;
       }
+      // Window rollovers keep the old audio and the video running while the
+      // next prepared window swaps in, so playback never pauses at a seam.
+      const rollover =
+        seamless &&
+        !keepOriginal &&
+        windowStart.current >= 0 &&
+        !!audio.current?.src;
       const ticket = ++serial.current;
       wantPlay.current = resume;
       buffering.current = true;
-      background.current = keepOriginal;
-      setLoading(true);
-      audio.current?.pause();
-      if (!keepOriginal) v.pause();
+      background.current = keepOriginal || rollover;
+      if (!rollover) {
+        setLoading(true);
+        audio.current?.pause();
+        if (!keepOriginal) v.pause();
+      }
       try {
-        const blob = await chunk(t, start);
+        const blob = await chunk(t, start, priority);
         if (!mounted.current || ticket !== serial.current) return;
         const a = audio.current!;
         if (url.current) URL.revokeObjectURL(url.current);
@@ -102,10 +131,17 @@ export function useSegmentAudio(
         setLoading(false);
         if (wantPlay.current) {
           await a.play();
-          await v.play();
+          if (v.paused) await v.play();
         }
       } catch (e) {
         if (mounted.current && ticket === serial.current) {
+          if (isTrackCancelled(e)) {
+            buffering.current = false;
+            background.current = false;
+            setLoading(false);
+            if (windowStart.current < 0) restore();
+            return;
+          }
           const resume = wantPlay.current;
           restore();
           current.current.notify(
@@ -122,18 +158,30 @@ export function useSegmentAudio(
   const select = useCallback(
     (track: EmbeddedTrack | null, resumePlayback?: boolean) => {
       if (!track) {
+        service.current?.interrupt?.();
         const resume = wantPlay.current;
         restore();
         if (resume) video.current?.play().catch(() => {});
         return;
       }
+      const manual = resumePlayback === undefined;
+      if (manual) {
+        service.current?.interrupt?.();
+        cache.current.clear();
+      }
       selected.current = track;
-      if (resumePlayback === undefined) setActive(track.index);
+      if (manual) setActive(track.index);
       windowStart.current = -1;
       const v = video.current;
       if (v) {
-        if (resumePlayback === undefined) v.muted = true;
-        void prepare(v.currentTime, !v.paused, resumePlayback !== undefined);
+        if (manual) v.muted = true;
+        void prepare(
+          v.currentTime,
+          !v.paused,
+          !manual,
+          false,
+          manual ? "interactive" : "playback",
+        );
       }
     },
     [video, prepare, restore],
@@ -164,16 +212,17 @@ export function useSegmentAudio(
       const t = selected.current,
         a = audio.current;
       if (!t || !a || buffering.current) return;
+      const WINDOW = service.current?.audioWindowSeconds ?? 120;
       const elapsed = v.currentTime - windowStart.current;
       if (elapsed < 0 || elapsed >= WINDOW) {
-        void prepare(v.currentTime, !v.paused);
+        void prepare(v.currentTime, !v.paused, false, true);
         return;
       }
       if (Math.abs(a.currentTime - elapsed) > 0.35)
         a.currentTime = Math.max(0, elapsed);
       if (
         !v.paused &&
-        WINDOW - elapsed < 25 &&
+        WINDOW - elapsed < Math.min(25, WINDOW / 3) &&
         Number.isFinite(v.duration) &&
         windowStart.current + WINDOW < v.duration
       )
