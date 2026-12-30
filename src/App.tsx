@@ -1847,6 +1847,7 @@ export default function App() {
                 "",
               );
               setPlayer(null);
+              setMini(false);
               setBlinds(false);
             }}
             onFavorite={() =>

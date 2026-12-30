@@ -284,7 +284,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       "-i",
       "captions.srt",
       "-t",
-      "12",
+      "180",
       "-map",
       "0:v",
       "-map",
@@ -400,6 +400,52 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       page.evaluate(() => (window as any).__alternateAudio.playbackRate),
     )
     .toBe(1.5);
+  // Cross a real extracted-audio boundary without pausing the video or
+  // treating the rollover as viewer activity.
+  await page.locator("video").evaluate(async (v: HTMLVideoElement) => {
+    v.currentTime = 110;
+    await v.play().catch((error: DOMException) => {
+      if (error.name !== "AbortError") throw error;
+    });
+  });
+  await expect
+    .poll(
+      () => page.locator("video").evaluate((v: HTMLVideoElement) => !v.paused),
+      { timeout: 30000 },
+    )
+    .toBe(true);
+  await expect(page.locator(".player-stage")).toHaveClass(/controls-hidden/);
+  const priorAudio = await page.evaluate(
+    () => (window as any).__alternateAudio.src,
+  );
+  await page.locator("video").evaluate((v: HTMLVideoElement) => {
+    (window as any).__seamControlsShown = false;
+    (window as any).__seamPauses = 0;
+    v.addEventListener("pause", () => (window as any).__seamPauses++);
+    const stage = v.closest(".player-stage")!;
+    const observer = new MutationObserver(() => {
+      if (stage.classList.contains("controls-visible"))
+        (window as any).__seamControlsShown = true;
+    });
+    observer.observe(stage, { attributes: true, attributeFilter: ["class"] });
+    (window as any).__seamObserver = observer;
+    v.currentTime = 119.8;
+  });
+  await expect
+    .poll(
+      () =>
+        page.evaluate((prior) => {
+          const a = (window as any).__alternateAudio as HTMLAudioElement;
+          return a.src !== prior && !a.paused && a.readyState >= 2;
+        }, priorAudio),
+      { timeout: 30000 },
+    )
+    .toBe(true);
+  expect(await page.evaluate(() => (window as any).__seamPauses)).toBe(0);
+  expect(await page.evaluate(() => (window as any).__seamControlsShown)).toBe(
+    false,
+  );
+  await page.evaluate(() => (window as any).__seamObserver.disconnect());
   await page.locator("video").evaluate((v: HTMLVideoElement) => v.pause());
   await expect
     .poll(() => page.evaluate(() => (window as any).__alternateAudio.paused))
@@ -416,6 +462,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
     v.pause();
   });
   await page.getByRole("button", { name: "Back to library" }).click();
+  await page.getByRole("button", { name: "Close video" }).click();
   await page
     .locator(".library-section")
     .getByRole("button", { name: "Play Embedded.mkv", exact: true })
@@ -446,6 +493,8 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       const sub = probe.tracks.find((t: any) => t.type === "subtitle");
       const audio = probe.tracks.filter((t: any) => t.type === "audio");
       const cues = await s.subtitles(sub);
+      const windowCues = await s.subtitlesWindow(sub, 0, 30);
+      const emptyWindow = await s.subtitlesWindow(sub, 60, 30);
       const blob = await s.audioSegment(audio[1], 0);
       const a = new Audio();
       const url = URL.createObjectURL(blob);
@@ -458,7 +507,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       a.removeAttribute("src");
       a.load();
       URL.revokeObjectURL(url);
-      return { tracks: probe.tracks, cues, duration };
+      return { tracks: probe.tracks, cues, windowCues, emptyWindow, duration };
     } finally {
       s.dispose();
     }
@@ -469,5 +518,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       .map((t: any) => t.language),
   ).toEqual(["eng", "spa"]);
   expect(result.cues[0].text).toBe("Embedded movie subtitles.");
+  expect(result.windowCues[0].text).toBe("Embedded movie subtitles.");
+  expect(result.emptyWindow).toEqual([]);
   expect(result.duration).toBeGreaterThan(10);
 });
